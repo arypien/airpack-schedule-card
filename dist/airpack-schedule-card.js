@@ -1,5 +1,7 @@
 import { LitElement, html, css } from 'https://unpkg.com/lit-element@2.4.0/lit-element.js?module';
 
+const CARD_VERSION = '1.0.1';
+
 /* ==================================================================
  * TŁUMACZENIA (i18n)
  * ================================================================== */
@@ -23,6 +25,11 @@ const I18N = {
         // Placeholdery
         missing_entity: '— brak encji —',
         unavailable: '— niedostępne —',
+        episode_disabled: '— ustaw godzinę —',
+        episode_disabled_title: 'Odcinek wyłączony (brak godziny) — wpisz godzinę, aby go uruchomić',
+
+        // Błędy zapisu
+        write_error: 'Home Assistant odrzucił zapis',
 
         // Banner
         missing_banner_title: '⚠ Brakujące encje',
@@ -116,6 +123,10 @@ const I18N = {
 
         missing_entity: '— missing entity —',
         unavailable: '— unavailable —',
+        episode_disabled: '— set a time —',
+        episode_disabled_title: 'Episode disabled (no start time) — enter a time to enable it',
+
+        write_error: 'Home Assistant rejected the write',
 
         missing_banner_title: '⚠ Missing entities',
         and_more: '…and {n} more',
@@ -396,6 +407,8 @@ class AirpackScheduleCard extends LitElement {
       _season: { type: String },
       _config: { type: Object },
       _confirmReset: { type: Boolean },
+      _lang: { type: String },
+      _writeError: { type: String },
     };
   }
 
@@ -408,6 +421,9 @@ class AirpackScheduleCard extends LitElement {
     this._resetTimer = null;
     this._scanCache = null;
     this._lang = 'en';
+    this._writeError = '';
+    this._errorTimer = null;
+    this._live = new Map();
   }
 
   setConfig(config) {
@@ -448,15 +464,18 @@ class AirpackScheduleCard extends LitElement {
   }
 
   /* --- Tłumaczenia --- */
-  get _t() { return makeT(this._lang); }
+  get _t() { return makeT(this._langNow); }
+
+  /** Język liczony od razu z `hass` — bez przeskoku EN→PL po pierwszym renderze. */
+  get _langNow() { return detectLanguage(this.hass, this._config && this._config.language); }
 
   _seasonLabel(season) {
-    if (this._lang === 'pl') return season.label_pl || season.label || season.key;
+    if (this._langNow === 'pl') return season.label_pl || season.label || season.key;
     return season.label_en || season.label || season.key;
   }
 
   _dayLabel(day) {
-    if (this._lang === 'pl') return day.label;
+    if (this._langNow === 'pl') return day.label;
     return day.label_en || day.label;
   }
 
@@ -536,17 +555,76 @@ class AirpackScheduleCard extends LitElement {
   /* --- Walidacja --- */
   _entityStatus(entityId) {
     if (!entityId) return 'missing';
-    if (!this.hass?.states) return 'unknown';
+    if (!this.hass?.states) return 'unavailable';
     const obj = this.hass.states[entityId];
     if (!obj) return 'missing';
     const s = obj.state;
-    if (s === 'unknown' || s === 'unavailable') return 'unavailable';
+    if (s === 'unavailable') return 'unavailable';
+    // 'unknown' = encja istnieje, tylko nie ma wartości — tak wygląda wyłączony
+    // odcinek (rejestr 0xA200) albo świeżo dodana encja. Zapis jest wtedy dozwolony,
+    // bo właśnie przez zapis godziny odcinek się włącza.
+    if (s === 'unknown') return 'unknown';
     return 'ok';
+  }
+
+  _writable(status) {
+    return status === 'ok' || status === 'unknown';
+  }
+
+  /** Zakres encji `number` brany z atrybutów HA (min/max/step), nie z hardkodu. */
+  _numAttrs(entityId, dmin, dmax, dstep) {
+    const a = (entityId && this.hass?.states?.[entityId]?.attributes) || {};
+    const nm = (v, fb) => (Number.isFinite(Number(v)) ? Number(v) : fb);
+    const step = nm(a.step, dstep);
+    return { min: nm(a.min, dmin), max: nm(a.max, dmax), step: step > 0 ? step : dstep };
   }
 
   _state(entityId) {
     if (!entityId) return undefined;
     return this.hass?.states?.[entityId]?.state;
+  }
+
+  /* --- Podgląd wartości w trakcie przeciągania suwaka -------------------
+   * Wcześniej handler @input wpisywał textContent prosto do DOM, o czym Lit
+   * nie wiedział — po zmianie w jednym dniu etykiety w innych dniach
+   * zostawały z poprzednią wartością aż do odświeżenia strony. Teraz wartość
+   * trzymamy per encja i renderujemy normalnie. */
+  _liveVal(entityId, fallback) {
+    const v = entityId ? this._live.get(entityId) : undefined;
+    return v === undefined ? fallback : Number(v);
+  }
+
+  _setLive(entityId, value) {
+    if (!entityId) return;
+    if (this._live.get(entityId) === String(value)) return;
+    this._live.set(entityId, String(value));
+    this.requestUpdate();
+  }
+
+  _clearLive(entityId) {
+    if (entityId && this._live.delete(entityId)) this.requestUpdate();
+  }
+
+  /** Usuwa podgląd, gdy encja dogoniła wartość albo zniknęła. */
+  _pruneLive() {
+    for (const [id, v] of this._live) {
+      const st = this._state(id);
+      if (st === undefined || Number(st) === Number(v)) this._live.delete(id);
+    }
+  }
+
+  /** Wymusza zgodność suwaków z wyrenderowaną wartością.
+   * Lit pomija ustawienie property, gdy wartość „nie zmieniła się” od
+   * ostatniego renderu — a DOM mógł zostać zmieniony ręcznie (przeciąganie,
+   * które nie wysłało `change`). Bez tego inne dni potrafiły pokazywać
+   * wartość z innego dnia do czasu odświeżenia strony. */
+  _syncRanges() {
+    const sr = this.shadowRoot;
+    if (!sr) return;
+    for (const el of sr.querySelectorAll('input[data-v]')) {
+      const v = el.getAttribute('data-v');
+      if (v !== null && el.value !== v) el.value = v;
+    }
   }
 
   _num(state, fallback) {
@@ -579,32 +657,67 @@ class AirpackScheduleCard extends LitElement {
   }
 
   /* --- Akcje HA --- */
+  _reportError(entityId, err) {
+    const msg = (err && (err.message || err.error_description || err.error)) || String(err || 'unknown error');
+    const id = entityId || '';
+    this._writeError = id ? `${id}: ${msg}` : msg;
+    // Nieudany zapis: wróć do wartości z encji, nie zostawiaj podglądu z suwaka
+    if (entityId) this._live.delete(entityId);
+    console.error('[airpack-schedule-card] service call failed:', entityId, err);
+    clearTimeout(this._errorTimer);
+    this._errorTimer = setTimeout(() => { this._writeError = ''; }, 8000);
+  }
+
+  _call(domain, service, data) {
+    if (!this.hass?.callService) return Promise.resolve();
+    try {
+      const p = this.hass.callService(domain, service, data);
+      if (p && typeof p.catch === 'function') {
+        return p.catch((e) => this._reportError(data?.entity_id, e));
+      }
+      return Promise.resolve(p);
+    } catch (e) {
+      this._reportError(data?.entity_id, e);
+      return Promise.resolve();
+    }
+  }
+
   _setTime(entityId, value) {
     if (!value || !entityId) return;
-    if (this._entityStatus(entityId) !== 'ok') {
+    if (!this._writable(this._entityStatus(entityId))) {
       console.warn(`[airpack-schedule-card] Skipping write — entity unavailable: ${entityId}`);
       return;
     }
-    this.hass.callService('time', 'set_value', { entity_id: entityId, time: value });
+    this._call('time', 'set_value', { entity_id: entityId, time: value });
   }
   _setNumber(entityId, value) {
     if (!entityId) return;
-    if (this._entityStatus(entityId) !== 'ok') {
+    if (!this._writable(this._entityStatus(entityId))) {
       console.warn(`[airpack-schedule-card] Skipping write — entity unavailable: ${entityId}`);
       return;
     }
-    this.hass.callService('number', 'set_value', { entity_id: entityId, value: Number(value) });
+    const { min, max } = this._numAttrs(entityId, -1e6, 1e6, 1);
+    let v = Number(value);
+    if (!Number.isFinite(v)) return;
+    if (v < min || v > max) {
+      const clamped = Math.min(max, Math.max(min, v));
+      console.warn(`[airpack-schedule-card] ${entityId}: ${v} poza zakresem ${min}–${max} → ${clamped}`);
+      v = clamped;
+    }
+    this._call('number', 'set_value', { entity_id: entityId, value: v });
+    // Trzymaj etykietę spójną z tym, co poszło do HA (także po przycięciu)
+    this._setLive(entityId, v);
   }
   _setSeason(seasonKey) {
     const season = this._config.seasons[seasonKey];
     if (!season) return;
     const entityId = this._getEntity('season');
     this._season = seasonKey;
-    if (this._entityStatus(entityId) !== 'ok') {
+    if (!this._writable(this._entityStatus(entityId))) {
       console.warn(`[airpack-schedule-card] Skipping season change — entity unavailable: ${entityId}`);
       return;
     }
-    this.hass.callService('select', 'select_option', {
+    this._call('select', 'select_option', {
       entity_id: entityId,
       option: season.option,
     });
@@ -637,6 +750,7 @@ class AirpackScheduleCard extends LitElement {
   async _resetToDefaults() {
     const scope = this._config.reset_scope || 'day';
     const days = scope === 'season' ? DAYS.map(d => d.key) : [this._day];
+    this._live.clear();
     const calls = [];
     const skipped = [];
 
@@ -648,22 +762,22 @@ class AirpackScheduleCard extends LitElement {
         const intId = this._getEntity('intensity', day, n);
         const tmpId = this._getEntity('temp', day, n);
 
-        if (this._entityStatus(timeId) === 'ok') {
-          calls.push(this.hass.callService('time', 'set_value', { entity_id: timeId, time: ep.time }));
+        if (this._writable(this._entityStatus(timeId))) {
+          calls.push(this._call('time', 'set_value', { entity_id: timeId, time: ep.time }));
         } else skipped.push(timeId);
 
-        if (this._entityStatus(intId) === 'ok') {
-          calls.push(this.hass.callService('number', 'set_value', { entity_id: intId, value: ep.intensity }));
+        if (this._writable(this._entityStatus(intId))) {
+          calls.push(this._call('number', 'set_value', { entity_id: intId, value: ep.intensity }));
         } else skipped.push(intId);
 
-        if (this._entityStatus(tmpId) === 'ok') {
-          calls.push(this.hass.callService('number', 'set_value', { entity_id: tmpId, value: ep.temp }));
+        if (this._writable(this._entityStatus(tmpId))) {
+          calls.push(this._call('number', 'set_value', { entity_id: tmpId, value: ep.temp }));
         } else skipped.push(tmpId);
       });
 
         const ventId = this._getEntity('ventilation', day);
-        if (this._entityStatus(ventId) === 'ok') {
-          calls.push(this.hass.callService('time', 'set_value', {
+        if (this._writable(this._entityStatus(ventId))) {
+          calls.push(this._call('time', 'set_value', {
             entity_id: ventId, time: this._config.vent_default_time,
           }));
         } else skipped.push(ventId);
@@ -692,7 +806,22 @@ class AirpackScheduleCard extends LitElement {
   }
 
   /* --- Cykl życia --- */
+  /* lit-element 2.4 nie woła `willUpdate` — logika podglądów musi wejść
+   * w `update()`, czyli przed renderem. */
+  update(changed) {
+    if (changed.has('_day') || changed.has('_season')) {
+      // Zmiana dnia/sezonu: podglądy z suwaków innych encji nie mają sensu
+      this._live.clear();
+    } else if (changed.has('hass')) {
+      // Encja dogoniła wartość z suwaka → podgląd niepotrzebny
+      this._pruneLive();
+    }
+    super.update(changed);
+  }
+
   updated(changed) {
+    // Suwak/pole czasu mogły zostać zmienione ręcznie — dociągnij DOM do stanu
+    this._syncRanges();
     if (changed.has('hass') || changed.has('_config')) {
       // Wykryj język na nowo (może się zmienić w HA)
       const newLang = detectLanguage(this.hass, this._config.language);
@@ -709,6 +838,7 @@ class AirpackScheduleCard extends LitElement {
   disconnectedCallback() {
     super.disconnectedCallback();
     clearTimeout(this._resetTimer);
+    clearTimeout(this._errorTimer);
   }
 
   /* ==================================================================
@@ -959,6 +1089,24 @@ class AirpackScheduleCard extends LitElement {
       color: var(--text-dim); font-size: 0.93em;
       margin-top: 0.29em;
     }
+    .write-error {
+      margin-bottom: 1em;
+      padding: 0.71em 1em;
+      border-radius: 0.57em;
+      font-size: 0.86em;
+      line-height: 1.45;
+      color: var(--text);
+      background: color-mix(in srgb, var(--danger) 14%, var(--panel));
+      border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--line));
+      overflow-wrap: anywhere;
+    }
+    .write-error code { font-family: var(--font-mono); font-size: 0.92em; }
+    /* Odcinek wyłączony: puste pole godziny z przerywaną ramką */
+    .time-input.is-empty { border-style: dashed; opacity: 0.9; }
+    .ep-off {
+      font-size: 0.72em; color: var(--text-faint);
+      margin-left: 0.43em; white-space: nowrap;
+    }
     .banner-hint code {
       font-family: var(--font-mono); font-size: 0.93em;
     }
@@ -1030,6 +1178,10 @@ class AirpackScheduleCard extends LitElement {
       </div>
 
       ${missing.length > 0 ? this._renderMissingBanner(missing) : ''}
+      ${this._writeError ? html`
+        <div class="write-error" title="${this._writeError}">
+          ⚠ ${t('write_error')}: <code>${this._writeError}</code>
+        </div>` : ''}
 
       <div class="panel">
       <div class="days">
@@ -1098,11 +1250,26 @@ class AirpackScheduleCard extends LitElement {
     const stTime = this._entityStatus(timeId);
     const stInt  = this._entityStatus(intId);
     const stTmp  = this._entityStatus(tmpId);
-    const hasProblem = [stTime, stInt, stTmp].some(s => s !== 'ok');
+    const hasProblem = [stTime, stInt, stTmp].some(s => !this._writable(s));
 
-    const timeVal      = stTime === 'ok' ? this._formatTime(this._state(timeId)) : null;
-    const intensityVal = stInt  === 'ok' ? this._num(this._state(intId), 0) : null;
-    const tempVal      = stTmp  === 'ok' ? this._num(this._state(tmpId), 20) : null;
+    // 'unknown' na czasie = odcinek wyłączony (0xA200). Pozwalamy wpisać godzinę,
+    // bo to właśnie sposób na włączenie odcinka.
+    const disabled     = stTime === 'unknown';
+    const timeVal      = this._writable(stTime) ? this._formatTime(this._state(timeId)) : null;
+    const intensityVal = this._writable(stInt)  ? this._num(this._state(intId), 50) : null;
+    const tempVal      = this._writable(stTmp)  ? this._num(this._state(tmpId), 20) : null;
+    // Podgląd z suwaka (przeciąganie) ma pierwszeństwo przed stanem encji
+    const intShown = intensityVal === null ? null : this._liveVal(intId, intensityVal);
+    const tmpShown = tempVal === null ? null : this._liveVal(tmpId, tempVal);
+
+    // Zakresy z atrybutów encji (min/max/step), nie z hardkodu
+    const intR = this._numAttrs(intId, 10, 100, 1);
+    const tmpBase = this._numAttrs(tmpId, 10, 45, 0.5);
+    // Jeśli encja trzyma wartość poza zadeklarowanym zakresem, rozszerz suwak,
+    // żeby nie pokazywał dociśniętego końca i nie nadpisywał stanu po cichu.
+    const tmpR = tmpShown !== null
+      ? { ...tmpBase, min: Math.min(tmpBase.min, tmpShown), max: Math.max(tmpBase.max, tmpShown) }
+      : tmpBase;
 
     const ph = (status) => status === 'unavailable' ? t('unavailable') : t('missing_entity');
 
@@ -1114,27 +1281,26 @@ class AirpackScheduleCard extends LitElement {
     </div>
     <div class="ep-main">
     <div class="ep-row1">
-    ${timeVal !== null ? html`
-      <input type="time" class="time-input" .value=${timeVal}
+    ${this._writable(stTime) ? html`
+      <input type="time" class="time-input ${timeVal ? '' : 'is-empty'}" .value=${timeVal || ''} data-v=${timeVal || ''}
+      title=${disabled ? t('episode_disabled_title') : ''}
       @change=${(e) => this._setTime(timeId, e.target.value)}>
+      ${disabled ? html`<span class="ep-off">${t('episode_disabled')}</span>` : ''}
       ` : html`
       <span class="placeholder" title="${timeId || '(brak)'}">${ph(stTime)}</span>
       `}
-      ${tempVal !== null ? html`
-        <span class="temp-readout">${tempVal}${t('supply_readout')}</span>
+      ${tmpShown !== null ? html`
+        <span class="temp-readout">${tmpShown}${t('supply_readout')}</span>
         ` : ''}
         </div>
 
         <div class="intensity-row">
         <span class="slider-label">${t('intensity')}</span>
-        ${intensityVal !== null ? html`
-          <input type="range" min="0" max="100" step="5" .value=${intensityVal}
-          @input=${(e) => {
-            e.target.closest('.intensity-row')
-            .querySelector('.slider-val').textContent = e.target.value + '%';
-          }}
+        ${intShown !== null ? html`
+          <input type="range" min=${intR.min} max=${intR.max} step=${intR.step} .value=${intShown} data-v=${intShown}
+          @input=${(e) => this._setLive(intId, e.target.value)}
           @change=${(e) => this._setNumber(intId, e.target.value)}>
-          <span class="slider-val">${intensityVal}%</span>
+          <span class="slider-val">${intShown}%</span>
           ` : html`
           <span class="placeholder" style="flex:1" title="${intId || '(brak)'}">${ph(stInt)}</span>
           <span class="slider-val">—</span>
@@ -1143,16 +1309,11 @@ class AirpackScheduleCard extends LitElement {
 
           <div class="temp-row">
           <span class="slider-label">${t('supply_temp')}</span>
-          ${tempVal !== null ? html`
-            <input type="range" min="14" max="28" step="0.5" .value=${tempVal}
-            @input=${(e) => {
-              e.target.closest('.temp-row')
-              .querySelector('.slider-val').textContent = e.target.value + '°C';
-              e.target.closest('.ep-main')
-              .querySelector('.temp-readout').textContent = e.target.value + t('supply_readout');
-            }}
+          ${tmpShown !== null ? html`
+            <input type="range" min=${tmpR.min} max=${tmpR.max} step=${tmpR.step} .value=${tmpShown} data-v=${tmpShown}
+            @input=${(e) => this._setLive(tmpId, e.target.value)}
             @change=${(e) => this._setNumber(tmpId, e.target.value)}>
-            <span class="slider-val">${tempVal}°C</span>
+            <span class="slider-val">${tmpShown}°C</span>
             ` : html`
             <span class="placeholder" style="flex:1" title="${tmpId || '(brak)'}">${ph(stTmp)}</span>
             <span class="slider-val">—</span>
@@ -1167,19 +1328,20 @@ class AirpackScheduleCard extends LitElement {
     const t = this._t;
     const ventId = this._getEntity('ventilation', this._day);
     const status = this._entityStatus(ventId);
-    const ventVal = status === 'ok' ? this._formatTime(this._state(ventId)) : null;
+    const writable = this._writable(status);
+    const ventVal = writable ? this._formatTime(this._state(ventId)) : null;
     const ph = status === 'unavailable' ? t('unavailable') : t('missing_entity');
 
     return html`
-    <div class="episode ventilation ${status !== 'ok' ? 'episode-broken' : ''}">
+    <div class="episode ventilation ${writable ? '' : 'episode-broken'}">
     <div class="ep-label">
     ${t('ventilation')}
-    ${status !== 'ok' ? html`<span class="ep-warning" title="⚠">⚠</span>` : ''}
+    ${writable ? '' : html`<span class="ep-warning" title="⚠">⚠</span>`}
     </div>
     <div class="ep-main">
     <div class="ep-row1">
-    ${ventVal !== null ? html`
-      <input type="time" class="time-input" .value=${ventVal}
+    ${writable ? html`
+      <input type="time" class="time-input ${ventVal ? '' : 'is-empty'}" .value=${ventVal || ''} data-v=${ventVal || ''}
       @change=${(e) => this._setTime(ventId, e.target.value)}>
       ` : html`
       <span class="placeholder" title="${ventId || '(brak)'}">${ph}</span>
@@ -1485,6 +1647,13 @@ class AirpackScheduleCardEditor extends LitElement {
 }
 
 customElements.define('airpack-schedule-card-editor', AirpackScheduleCardEditor);
+
+/* Wersja widoczna w konsoli i w nagłówku karty — zdradza, czy przeglądarka wczytała nowy plik */
+console.info(
+  `%c AIRPACK-SCHEDULE-CARD %c v${CARD_VERSION} `,
+  'background:#c2410c;color:#fff;border-radius:3px 0 0 3px;padding:2px 4px',
+  'background:#1c1917;color:#fdba74;border-radius:0 3px 3px 0;padding:2px 4px',
+);
 
 /* ==================================================================
  * REJESTRACJA W PICKERZE HA
